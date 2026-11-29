@@ -21,6 +21,9 @@
 .Nm vpn log
 .Op Fl f
 .Op Fl n Ar lines
+.Nm vpn monitor
+.Op Fl i Ar seconds
+.Op Fl n Ar count
 .Nm vpn profile
 .Cm add | replace | list | remove
 .Op Ar file
@@ -99,6 +102,31 @@ follows it as it grows;
 .Fl n
 prints only the last
 .Ar lines .
+.It Nm vpn monitor Oo Fl i Ar seconds Oc Op Fl n Ar count
+Show download and upload speed as two live charts, each on its own scale,
+with the peak speed, session totals and time connected.
+Samples every
+.Ar seconds
+(default 1) and stops after
+.Ar count
+samples, or when
+.Sq q
+or Control-C is pressed.
+Does not need root.
+.Pp
+When standard output is not a terminal, prints one tab-separated line per
+sample instead: the time, download and upload speed in bytes per second, and
+total bytes received and sent, with
+.Ql -
+while the tunnel is down.
+.Pp
+Exits 3 if not connected.
+If the tunnel drops while running, the charts mark the gap with dots and
+continue when it comes back.
+Colors follow
+.Ev COLORTERM
+and are turned off by
+.Ev NO_COLOR .
 .It Nm vpn profile add Oo Fl p Ar name Oc Ar file
 Copy
 .Ar file
@@ -177,6 +205,14 @@ waits for the tunnel.
 Follow the log.
 .It Fl n Ar lines , Fl -lines Ns = Ns Ar lines
 Number of log lines to print.
+.It Fl n Ar count , Fl -count Ns = Ns Ar count
+Number of samples
+.Cm monitor
+takes before exiting.
+.It Fl i Ar seconds , Fl -interval Ns = Ns Ar seconds
+Time between
+.Cm monitor
+samples.
 .It Fl u Ar user , Fl -user Ns = Ns Ar user
 Username for
 .Cm creds set .
@@ -224,13 +260,19 @@ then
 .Pa /opt/homebrew/sbin/openvpn
 and
 .Pa /usr/local/sbin/openvpn .
-.It Ev VPN_STATE_DIR , VPN_KEYCHAIN , VPN_LAUNCHD_DIR , VPN_ALLOW_NONROOT
+.It Ev NO_COLOR
+If set,
+.Cm monitor
+draws without colors.
+.It Ev VPN_STATE_DIR , VPN_KEYCHAIN , VPN_LAUNCHD_DIR , VPN_ALLOW_NONROOT , VPN_INTERFACE
 For testing: override the state directory, keychain and launchd directory
 listed under
 .Sx FILES ,
-and with
-.Ev VPN_ALLOW_NONROOT Ns =1
-skip the root check.
+skip the root check with
+.Ev VPN_ALLOW_NONROOT Ns =1 ,
+and make
+.Cm monitor
+read a given network interface.
 .El
 .Sh FILES
 .Bl -tag -width Ds
@@ -262,7 +304,9 @@ Error.
 .It 2
 Invalid usage.
 .It 3
-.Cm status :
+.Cm status
+and
+.Cm monitor :
 disconnected;
 .Cm autostart status :
 disabled.
@@ -290,6 +334,10 @@ profile:   work
 \&...
 $ sudo vpn disconnect
 .Ed
+.Pp
+Watch traffic, or log it to a file:
+.Dl $ vpn monitor
+.Dl $ vpn monitor > traffic.tsv
 .Pp
 Run something only while connected:
 .Dl $ vpn -q status && ssh internal-host

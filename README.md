@@ -23,6 +23,7 @@ requires `sudo`.
 sudo vpn setup          # asks for your .ovpn path, VPN login, and autostart
 sudo vpn connect
 vpn status
+vpn monitor             # live traffic graph
 sudo vpn disconnect
 ```
 
@@ -32,6 +33,7 @@ sudo vpn disconnect
 | `sudo vpn connect` / `disconnect` | Connect in the background, or disconnect. |
 | `vpn status` | Connection state. Exits 0 when connected, so `vpn -q status && …` works. |
 | `vpn log [-f]` | The OpenVPN log. |
+| `vpn monitor` | Live download/upload graph. Piped, it prints tab-separated samples. |
 | `vpn profile add\|replace\|list\|remove` | Manage profiles (copies of `.ovpn` files in `~/.config/vpn`). |
 | `vpn creds set\|show\|clear` | Manage the stored username and password (`set` and `clear` need sudo). |
 | `sudo vpn autostart enable\|disable` | Connect when the Mac starts. |
