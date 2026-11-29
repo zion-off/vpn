@@ -1,0 +1,327 @@
+.Dd November 29, 2026
+.Dt VPN 1
+.Os macOS
+.Sh NAME
+.Nm vpn
+.Nd connect to OpenVPN profiles from the command line
+.Sh SYNOPSIS
+.Nm
+.Op Fl q
+.Op Fl p Ar profile
+.Ar command
+.Op Ar args
+.Pp
+.Nm sudo vpn setup
+.Op Fl t Ar seconds
+.Op Ar file
+.Nm sudo vpn connect
+.Op Fl t Ar seconds
+.Nm sudo vpn disconnect
+.Nm vpn status
+.Nm vpn log
+.Op Fl f
+.Op Fl n Ar lines
+.Nm vpn profile
+.Cm add | replace | list | remove
+.Op Ar file
+.Nm vpn creds
+.Cm set | show | clear
+.Op Fl u Ar user
+.Nm vpn autostart
+.Cm enable | disable | status
+.Op Fl -now
+.Sh DESCRIPTION
+.Nm
+connects to OpenVPN servers with
+.Xr openvpn 8 ,
+without a graphical client.
+It keeps a copy of each
+.Pa .ovpn
+file as a
+.Em profile ,
+stores the VPN username and password in the macOS System keychain, and can
+connect automatically when the Mac starts.
+.Pp
+Informational messages go to standard error and data to standard output, so
+output can be piped.
+Commands that change the system must run as root; run without
+.Xr sudo 8 ,
+they print the exact
+.Ql sudo vpn ...
+command to use and exit with status 77.
+.Sh COMMANDS
+.Bl -tag -width Ds
+.It Nm sudo vpn setup Oo Fl t Ar seconds Oc Op Ar file
+Interactive first-time setup.
+Asks for the path to an
+.Pa .ovpn
+file (unless
+.Ar file
+is given; tab completes, and paths dragged into Terminal work) and copies it
+into the configuration directory.
+If a profile already exists, offers to replace it.
+Then asks for the VPN username and password, whether to connect automatically
+at startup, and whether to connect now.
+Run it again at any time to replace the profile or the password.
+.It Nm sudo vpn connect Op Fl t Ar seconds
+Start
+.Xr openvpn 8
+in the background and wait up to
+.Ar seconds
+(default 30) for the tunnel to come up; 0 does not wait.
+Credentials come from the keychain; if none are stored, openvpn prompts for
+them.
+Interrupting the wait leaves the connection attempt running.
+Does nothing if already connected or connecting.
+.It Nm sudo vpn disconnect
+Stop the connection.
+Does nothing if not connected.
+.It Nm vpn status
+Print the state as
+.Ql key: value
+lines:
+.Cm state
+.Pq Cm connected , connecting No or Cm disconnected ,
+.Cm profile ,
+and when running
+.Cm pid ,
+.Cm interface ,
+.Cm address ,
+.Cm server
+and
+.Cm since .
+The exit status also reports the state; see
+.Sx EXIT STATUS .
+.It Nm vpn log Oo Fl f Oc Op Fl n Ar lines
+Print the OpenVPN log of the current or last connection.
+.Fl f
+follows it as it grows;
+.Fl n
+prints only the last
+.Ar lines .
+.It Nm vpn profile add Oo Fl p Ar name Oc Ar file
+Copy
+.Ar file
+in as a new profile, named after the file without
+.Pa .ovpn
+(characters other than letters, digits,
+.Ql \&. ,
+.Ql _
+and
+.Ql -
+become
+.Ql - )
+unless
+.Fl p
+is given.
+.It Nm vpn profile replace Ar file
+Overwrite the selected profile with
+.Ar file .
+Its credentials and autostart setting stay.
+A running connection keeps using the old file until reconnected.
+.It Nm vpn profile list
+Print profile names, one per line.
+This is the default for
+.Nm vpn profile .
+.It Nm vpn profile remove
+Delete the selected profile, its stored credentials and its autostart job.
+Needs root only when there are credentials or an autostart job to delete.
+.It Nm sudo vpn creds set Op Fl u Ar user
+Store the username and password, replacing any stored ones.
+On a terminal both are prompted for and the password is asked twice;
+otherwise the password is read from the first line of standard input and
+.Fl u
+is required.
+.It Nm vpn creds show
+Print the stored username.
+The password is never printed.
+.It Nm sudo vpn creds clear
+Delete the stored credentials.
+.It Nm sudo vpn autostart enable Oo Fl -now Oc Op Fl t Ar seconds
+Install a
+.Xr launchd 8
+job that connects when the Mac starts, before anyone logs in.
+Needs stored credentials, since nobody is there to type them.
+With
+.Fl -now ,
+also connect now.
+.Nm sudo vpn disconnect
+still disconnects until the next restart.
+.It Nm sudo vpn autostart disable Op Fl -now
+Remove the job.
+With
+.Fl -now ,
+also disconnect now.
+.It Nm vpn autostart Op Cm status
+Print
+.Cm enabled
+or
+.Cm disabled .
+.El
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl p Ar name , Fl -profile Ns = Ns Ar name
+The profile to act on.
+Defaults to
+.Ev VPN_PROFILE ,
+or to the only profile if there is just one.
+.It Fl q , Fl -quiet
+Print errors only.
+.Nm vpn Fl q Cm status
+prints nothing and only sets the exit status.
+.It Fl t Ar seconds , Fl -timeout Ns = Ns Ar seconds
+How long
+.Cm connect
+waits for the tunnel.
+.It Fl f , Fl -follow
+Follow the log.
+.It Fl n Ar lines , Fl -lines Ns = Ns Ar lines
+Number of log lines to print.
+.It Fl u Ar user , Fl -user Ns = Ns Ar user
+Username for
+.Cm creds set .
+.It Fl -now
+Act immediately as well; see
+.Cm autostart .
+.It Fl h , Fl -help
+Print help.
+.Nm vpn Ar command Fl -help
+prints help for one command.
+.It Fl V , Fl -version
+Print the version.
+.El
+.Pp
+Short options can be combined, as in
+.Fl qf ,
+and
+.Fl -
+ends option processing.
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev VPN_PROFILE
+Default profile name.
+.Xr sudo 8
+clears the environment, so with sudo use
+.Fl p
+instead.
+.It Ev VPN_CONFIG_DIR
+Where profiles are kept.
+Defaults to
+.Pa $XDG_CONFIG_HOME/vpn ,
+or
+.Pa ~/.config/vpn .
+Under
+.Xr sudo 8 ,
+.Pa ~
+is the home directory of the user who ran sudo.
+.It Ev VPN_OPENVPN
+Path to the
+.Xr openvpn 8
+binary.
+Defaults to the one on
+.Ev PATH ,
+then
+.Pa /opt/homebrew/sbin/openvpn
+and
+.Pa /usr/local/sbin/openvpn .
+.It Ev VPN_STATE_DIR , VPN_KEYCHAIN , VPN_LAUNCHD_DIR , VPN_ALLOW_NONROOT
+For testing: override the state directory, keychain and launchd directory
+listed under
+.Sx FILES ,
+and with
+.Ev VPN_ALLOW_NONROOT Ns =1
+skip the root check.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.config/vpn/ Ns Ar profile Ns Pa .ovpn
+Profiles, readable only by their owner.
+.It Pa /var/run/vpn/ Ns Ar profile Ns Pa .log
+OpenVPN log, owned by the profile's owner.
+Cleared at restart.
+.It Pa /var/run/vpn/ Ns Ar profile Ns Pa .pid
+Process ID of the running
+.Xr openvpn 8 .
+.It Pa /Library/Keychains/System.keychain
+Holds the credentials, as an application password item named
+.Ql vpn/ Ns Ar profile .
+Only root can read the password.
+.It Pa /Library/LaunchDaemons/local.vpn. Ns Ar profile Ns Pa .plist
+The autostart job.
+.El
+.Sh EXIT STATUS
+.Bl -tag -width Ds -compact
+.It 0
+Success; for
+.Cm status ,
+connected; for
+.Cm autostart status ,
+enabled.
+.It 1
+Error.
+.It 2
+Invalid usage.
+.It 3
+.Cm status :
+disconnected;
+.Cm autostart status :
+disabled.
+.It 4
+.Cm status :
+connecting.
+.It 77
+Needs root; rerun with
+.Xr sudo 8 .
+.It 130
+Interrupted while waiting to connect; the attempt continues in the background.
+.El
+.Sh EXAMPLES
+First-time setup:
+.Dl $ sudo vpn setup
+.Pp
+Connect, check, disconnect:
+.Bd -literal -offset indent
+$ sudo vpn connect
+connecting to work...
+connected on utun4 as 10.24.104.5
+$ vpn status
+state:     connected
+profile:   work
+\&...
+$ sudo vpn disconnect
+.Ed
+.Pp
+Run something only while connected:
+.Dl $ vpn -q status && ssh internal-host
+.Pp
+Store a password from a password manager without a prompt:
+.Dl $ op read op://Work/VPN/password | sudo vpn creds set -u alice
+.Pp
+Swap in a new profile file from IT:
+.Dl $ vpn profile replace ~/Downloads/new.ovpn
+.Sh SEE ALSO
+.Xr security 1 ,
+.Xr launchd 8 ,
+.Xr openvpn 8 ,
+.Xr sudo 8
+.Sh CAVEATS
+OpenVPN 2.x on macOS does not apply DNS servers pushed by the VPN server.
+Profiles that rely on VPN DNS need an
+.Cm up
+script, or a client such as Tunnelblick.
+.Pp
+Do not connect with another client, such as OpenVPN Connect, at the same
+time; the two will fight over routes.
+.Sh SECURITY CONSIDERATIONS
+The password is stored in the System keychain and passed to
+.Xr openvpn 8
+on standard input.
+It is never written to a file or shown in a command line.
+.Pp
+The autostart job runs the
+.Xr openvpn 8
+binary and reads the profile as root.
+Anyone who can modify either, such as a Homebrew installation or the
+profile's owner, can therefore run code as root at the next startup; this is
+the same trade-off as
+.Ql sudo brew services .
