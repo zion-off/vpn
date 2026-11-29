@@ -1,0 +1,969 @@
+#!/bin/bash
+#
+# vpn - connect to OpenVPN profiles from the command line (macOS)
+#
+# Full documentation: man vpn  (share/man/man1/vpn.1)
+
+set -u
+set -o pipefail
+
+readonly VERSION=0.1.0
+readonly PROG=vpn
+
+# Exit statuses. Documented under EXIT STATUS in vpn(1).
+readonly EX_ERR=1 EX_USAGE=2 EX_DOWN=3 EX_CONNECTING=4 EX_NOPERM=77
+
+# Under sudo, keep using the invoking user's profiles, not root's.
+USER_HOME=
+if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ]; then
+	USER_HOME=$(dscl . -read "/Users/$SUDO_USER" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p')
+fi
+USER_HOME=${USER_HOME:-$HOME}
+CONFIG_DIR=${VPN_CONFIG_DIR:-${XDG_CONFIG_HOME:-$USER_HOME/.config}/vpn}
+STATE_DIR=${VPN_STATE_DIR:-/var/run/vpn}
+KEYCHAIN=${VPN_KEYCHAIN:-/Library/Keychains/System.keychain}
+LAUNCHD_DIR=${VPN_LAUNCHD_DIR:-/Library/LaunchDaemons}
+
+# This runs as root, both for `sudo vpn connect` and for the boot-time
+# launchd job, so both paths connect the same way. It reads the credentials
+# from the keychain itself and hands them to openvpn on stdin, so the password
+# never touches the disk or a command line.
+# Arguments: mode(daemon|foreground) service keychain log pidfile openvpn profile
+ROOT_SCRIPT=$(cat <<'EOF'
+set -u
+mode=$1 service=$2 keychain=$3 log=$4 pidfile=$5 openvpn=$6 profile=$7
+fail() {
+	printf 'vpn: %s\n' "$1" >&2
+	if [ "$mode" = daemon ]; then printf 'vpn: %s\n' "$1" >>"$log"; fi
+	exit 1
+}
+mkdir -p "${log%/*}" "${pidfile%/*}" || exit 1
+rm -f "$log" "$pidfile"
+# openvpn would create the log as root-only; give it to the profile's owner.
+: >"$log" && chmod 600 "$log" && chown "$(stat -f %u "$profile")" "$log" 2>/dev/null
+set -- --config "$profile" --log-append "$log" --writepid "$pidfile"
+if [ "$mode" = daemon ]; then
+	set -- "$@" --daemon vpn
+else
+	exec >>"$log" 2>&1
+	set -- "$@" --connect-retry 2 15
+fi
+if attrs=$(security find-generic-password -s "$service" "$keychain" 2>/dev/null); then
+	user=$(printf '%s\n' "$attrs" | sed -n 's/^ *"acct"<blob>="\(.*\)"$/\1/p')
+	[ -n "$user" ] || fail "cannot read the username for $service from $keychain"
+	pass=$(security find-generic-password -s "$service" -w "$keychain") ||
+		fail "cannot read the password for $service from $keychain"
+	printf '%s\n%s\n' "$user" "$pass" | "$openvpn" "$@" --auth-user-pass /dev/stdin
+elif [ -t 0 ]; then
+	exec "$openvpn" "$@"
+else
+	fail "no credentials for $service in $keychain; store them with: sudo vpn creds set"
+fi
+EOF
+)
+
+# ---------------------------------------------------------------- output
+
+say() { [ "$QUIET" = 1 ] || printf '%s\n' "$*" >&2; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+die() {
+	printf '%s: %s\n' "$PROG" "$*" >&2
+	exit "$EX_ERR"
+}
+usage_error() {
+	printf '%s: %s\n' "$PROG" "$*" >&2
+	printf "Try '%s --help' for more information.\n" "$PROG" >&2
+	exit "$EX_USAGE"
+}
+
+# ---------------------------------------------------------------- help
+
+help_main() {
+	cat <<EOF
+Usage: vpn [-q] [-p profile] command [args]
+
+Connect to OpenVPN profiles from the command line.
+
+Commands:
+  connect             connect in the background and wait until connected
+  disconnect          disconnect
+  status              show the connection state
+  log                 print the OpenVPN log
+  setup [file]        guided first-time setup: profile, login, autostart
+  profile add|replace|list|remove
+                      manage profiles (copies of your .ovpn files)
+  creds set|show|clear
+                      manage the profile's username and password in the
+                      System keychain
+  autostart enable|disable|status
+                      connect automatically when the Mac starts
+
+Commands that change the system (connect, disconnect, setup, creds set|clear,
+autostart enable|disable) must be run with sudo; vpn says so when needed.
+
+Options:
+  -p, --profile name  profile to use (default: \$VPN_PROFILE, or the only one)
+  -q, --quiet         print errors only
+  -h, --help          show help; 'vpn command --help' for a command
+  -V, --version       show the version
+
+First-time setup:
+  sudo vpn setup
+
+See vpn(1) for details.
+EOF
+}
+
+help_connect() {
+	cat <<EOF
+Usage: sudo vpn connect [-t seconds]
+
+Connect in the background and wait until the tunnel is up. Credentials come
+from the System keychain (see 'vpn creds set'); if none are stored, openvpn
+asks for them. Does nothing if already connected.
+
+Options:
+  -t, --timeout seconds  how long to wait for the connection (default 30;
+                         0 returns right after starting)
+EOF
+}
+
+help_disconnect() {
+	cat <<EOF
+Usage: sudo vpn disconnect
+
+Disconnect. Does nothing if not connected.
+EOF
+}
+
+help_status() {
+	cat <<EOF
+Usage: vpn status
+
+Print the connection state as 'key: value' lines. Exits 0 when connected,
+3 when disconnected and 4 while connecting, so 'vpn -q status' works in
+scripts.
+EOF
+}
+
+help_log() {
+	cat <<EOF
+Usage: vpn log [-f] [-n lines]
+
+Print the OpenVPN log of the current or last connection.
+
+Options:
+  -f, --follow       keep printing new lines as they are written
+  -n, --lines lines  print only the last lines
+EOF
+}
+
+help_setup() {
+	cat <<EOF
+Usage: sudo vpn setup [-p name] [-t seconds] [file]
+
+Set up a profile step by step:
+  1. ask for the path to your .ovpn file (unless given) and copy it into
+     $CONFIG_DIR (if a profile already exists, offers to replace it)
+  2. store your VPN username and password in the System keychain
+  3. ask whether to connect automatically when the Mac starts
+  4. offer to connect now
+
+Run it again at any time to replace the profile or the password. Each step is
+also available as its own command: 'vpn profile', 'vpn creds', 'vpn autostart'.
+
+Options:
+  -p, --profile name     profile name (default: the existing profile, or the
+                         file name without .ovpn)
+  -t, --timeout seconds  how long to wait when connecting (default 30)
+EOF
+}
+
+help_profile() {
+	cat <<EOF
+Usage: vpn profile add [-p name] file
+       vpn profile replace file
+       vpn profile list
+       vpn profile remove        (needs sudo if credentials or autostart are set)
+
+A profile is a copy of an .ovpn file kept in $CONFIG_DIR, so the original
+can be moved or deleted. When copying, the obsolete 'ns-cert-type server'
+directive is replaced with its modern equivalent, 'remote-cert-tls server'.
+
+  add      copy the file in as a new profile, named after the file without
+           .ovpn unless -p is given
+  replace  overwrite the profile (chosen with -p, or the only one) with a new
+           file; its credentials and autostart setting stay as they are
+  list     print profile names, one per line (the default)
+  remove   delete the profile, its stored credentials and its autostart job
+EOF
+}
+
+help_creds() {
+	cat <<EOF
+Usage: sudo vpn creds set [-u user]
+       vpn creds show
+       sudo vpn creds clear
+
+Manage the VPN username and password for a profile. They are kept in the
+System keychain ($KEYCHAIN), where only root can read the password, so
+that 'vpn connect' and the boot-time job can both use them.
+
+  set    store the username and password, replacing any stored ones. Prompts
+         for both; if standard input is not a terminal, the password is read
+         from its first line and -u is required.
+  show   print the stored username (never the password)
+  clear  delete the stored credentials
+
+Options:
+  -u, --user user  username to store (set only)
+EOF
+}
+
+help_autostart() {
+	cat <<EOF
+Usage: sudo vpn autostart enable [--now] [-t seconds]
+       sudo vpn autostart disable [--now]
+       vpn autostart [status]
+
+Connect the profile automatically when the Mac starts, before anyone logs in,
+using a launchd job in $LAUNCHD_DIR. Requires stored credentials
+('vpn creds set'). 'sudo vpn disconnect' still disconnects until the next restart.
+
+  enable   install the job; with --now, also connect now
+  disable  remove the job; with --now, also disconnect now
+  status   print 'enabled' or 'disabled'; exits 0 if enabled, 3 if not
+
+Options:
+      --now              also connect (enable) or disconnect (disable) now
+  -t, --timeout seconds  with enable --now, how long to wait (default 30)
+EOF
+}
+
+# ---------------------------------------------------------------- helpers
+
+# Exits with a hint to rerun under sudo unless running as root.
+# VPN_ALLOW_NONROOT=1 skips the check, for testing with scratch paths.
+need_root() {
+	[ "$(id -u)" = 0 ] || [ "${VPN_ALLOW_NONROOT:-}" = 1 ] && return 0
+	printf "%s: '%s' needs root privileges; run:\n  sudo %s%s\n" \
+		"$PROG" "$POS0${POS1:+ $POS1}" "$PROG" "$ORIG_ARGS" >&2
+	exit "$EX_NOPERM"
+}
+
+# Under sudo, gives files back to the invoking user.
+own_by_user() {
+	if [ "$(id -u)" = 0 ] && [ -n "${SUDO_UID:-}" ]; then
+		chown "$SUDO_UID:${SUDO_GID:-20}" "$@"
+	fi
+}
+
+ensure_config_dir() {
+	local parent=${CONFIG_DIR%/*}
+	if [ ! -d "$parent" ]; then
+		mkdir -p "$parent" && own_by_user "$parent" || return 1
+	fi
+	if [ ! -d "$CONFIG_DIR" ]; then
+		mkdir "$CONFIG_DIR" && own_by_user "$CONFIG_DIR" || return 1
+	fi
+	chmod 700 "$CONFIG_DIR"
+}
+
+is_uint() { case $1 in '' | *[!0-9]*) return 1 ;; esac; }
+
+# Turns a file name into a valid profile name: "My VPN.ovpn" -> "My-VPN".
+name_from_file() {
+	basename "$1" .ovpn | sed -e 's/[^A-Za-z0-9._-]/-/g' -e 's/^[.-]*//'
+}
+
+valid_name() { case $1 in '' | .* | *[!A-Za-z0-9._-]*) return 1 ;; esac; }
+
+list_profiles() {
+	local f
+	for f in "$CONFIG_DIR"/*.ovpn; do
+		[ -f "$f" ] || continue
+		f=${f##*/}
+		printf '%s\n' "${f%.ovpn}"
+	done
+}
+
+# Sets PROFILE and the paths derived from it.
+resolve_profile() {
+	local name=${PROFILE_OPT:-${VPN_PROFILE:-}} all n
+	if [ -z "$name" ]; then
+		all=$(list_profiles)
+		n=$(printf '%s' "$all" | grep -c .)
+		case $n in
+		0) die "no profiles yet; set one up with: sudo vpn setup" ;;
+		1) name=$all ;;
+		*) die "several profiles; pick one with -p or VPN_PROFILE: $(printf '%s' "$all" | tr '\n' ' ')" ;;
+		esac
+	fi
+	set_profile "$name"
+	[ -f "$PROFILE_FILE" ] || die "no such profile: $name (see: vpn profile list)"
+}
+
+# Sets PROFILE and the paths derived from it; the profile need not exist yet.
+set_profile() {
+	local name=$1
+	valid_name "$name" || die "invalid profile name: $name (use letters, digits, '.', '_' and '-')"
+	PROFILE=$name
+	PROFILE_FILE=$CONFIG_DIR/$name.ovpn
+	SERVICE=vpn/$name
+	LOG=$STATE_DIR/$name.log
+	PIDFILE=$STATE_DIR/$name.pid
+	LABEL=local.vpn.$name
+	PLIST=$LAUNCHD_DIR/$LABEL.plist
+}
+
+find_openvpn() {
+	local b=${VPN_OPENVPN:-} c
+	[ -n "$b" ] || b=$(command -v openvpn 2>/dev/null) || b=
+	if [ -z "$b" ]; then
+		for c in /opt/homebrew/sbin/openvpn /usr/local/sbin/openvpn; do
+			if [ -x "$c" ]; then b=$c && break; fi
+		done
+	fi
+	[ -n "$b" ] && [ -x "$b" ] || die "openvpn not found; install it with: brew install openvpn"
+	OPENVPN=$b
+}
+
+# Prints the pid of this profile's openvpn process, if it is running.
+running_pid() {
+	local pid
+	[ -r "$PIDFILE" ] || return 1
+	pid=$(tr -cd '0-9' <"$PIDFILE")
+	[ -n "$pid" ] || return 1
+	case $(ps -p "$pid" -o comm= 2>/dev/null) in
+	*openvpn) printf '%s\n' "$pid" ;;
+	*) return 1 ;;
+	esac
+}
+
+# Prints connected, connecting or disconnected. The tunnel is up when the
+# last "Initialization Sequence Completed" in the log comes after the last
+# restart or failure.
+conn_state() {
+	local ok bad
+	if ! running_pid >/dev/null; then
+		echo disconnected
+		return
+	fi
+	ok=$(grep -n 'Initialization Sequence Completed' "$LOG" 2>/dev/null | tail -n 1 | cut -d: -f1)
+	bad=$(grep -n -E 'SIGUSR1\[|SIGHUP\[|Restart pause|AUTH_FAILED' "$LOG" 2>/dev/null | tail -n 1 | cut -d: -f1)
+	if [ -n "$ok" ] && [ "$ok" -gt "${bad:-0}" ]; then
+		echo connected
+	else
+		echo connecting
+	fi
+}
+
+log_interface() { grep -Eo 'utun[0-9]+' "$LOG" 2>/dev/null | tail -n 1; }
+
+iface_address() { ifconfig "$1" 2>/dev/null | awk '$1 == "inet" { print $2; exit }'; }
+
+log_server() {
+	grep -Eo 'Peer Connection Initiated with [^ ]+' "$LOG" 2>/dev/null | tail -n 1 |
+		sed -E 's/.* with //; s/^\[AF_INET6?\]//'
+}
+
+log_since() {
+	grep 'Initialization Sequence Completed' "$LOG" 2>/dev/null | tail -n 1 |
+		grep -Eo '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}'
+}
+
+# Text for security(1)'s interactive mode: quote and escape \ and ".
+sec_quote() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
+
+stored_user() {
+	security find-generic-password -s "$SERVICE" "$KEYCHAIN" 2>/dev/null |
+		sed -n 's/^ *"acct"<blob>="\(.*\)"$/\1/p'
+}
+
+delete_creds() {
+	local i=0
+	while [ $i -lt 20 ] &&
+		security delete-generic-password -s "$SERVICE" "$KEYCHAIN" >/dev/null 2>&1; do
+		i=$((i + 1))
+	done
+	[ $i -gt 0 ]
+}
+
+xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+wait_connected() {
+	local timeout=${TIMEOUT:-30} ticks=0 state iface addr
+	if [ "$timeout" -eq 0 ]; then
+		say "started $PROFILE; check with: vpn status"
+		return 0
+	fi
+	trap 'echo >&2; say "still connecting in the background; check with: vpn status, stop with: sudo vpn disconnect"; exit 130' INT
+	say "connecting to $PROFILE..."
+	while :; do
+		if grep -q AUTH_FAILED "$LOG" 2>/dev/null; then
+			die "authentication failed; update the stored password with: sudo vpn creds set"
+		fi
+		state=$(conn_state)
+		if [ "$state" = connected ]; then
+			trap - INT
+			iface=$(log_interface)
+			addr=$(iface_address "$iface")
+			say "connected${iface:+ on $iface}${addr:+ as $addr}"
+			return 0
+		fi
+		# Give openvpn a moment to write its pid file before calling it dead.
+		if [ "$state" = disconnected ] && [ $ticks -ge 6 ]; then
+			printf '%s: openvpn exited; end of %s:\n' "$PROG" "$LOG" >&2
+			tail -n 8 "$LOG" >&2 2>/dev/null
+			exit "$EX_ERR"
+		fi
+		if [ $ticks -ge $((timeout * 2)) ]; then
+			trap - INT
+			die "not connected after ${timeout}s; still trying in the background (watch: vpn log -f, stop: sudo vpn disconnect)"
+		fi
+		sleep 0.5
+		ticks=$((ticks + 1))
+	done
+}
+
+# ---------------------------------------------------------------- commands
+
+cmd_connect() {
+	resolve_profile
+	find_openvpn
+	case $(conn_state) in
+	connected)
+		say "already connected to $PROFILE"
+		return 0
+		;;
+	connecting)
+		say "already connecting to $PROFILE; watch with: vpn log -f"
+		return 0
+		;;
+	esac
+	need_root
+	if pgrep -f 'OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect' >/dev/null 2>&1; then
+		warn "OpenVPN Connect is running; if it is connected too, the two will fight over routes"
+	fi
+	/bin/sh -c "$ROOT_SCRIPT" vpn daemon \
+		"$SERVICE" "$KEYCHAIN" "$LOG" "$PIDFILE" "$OPENVPN" "$PROFILE_FILE" ||
+		exit "$EX_ERR" # the reason is already on stderr
+	wait_connected
+}
+
+cmd_disconnect() {
+	local pid i=0
+	resolve_profile
+	if ! pid=$(running_pid); then
+		say "not connected to $PROFILE"
+		return 0
+	fi
+	need_root
+	kill -TERM "$pid" || die "could not stop openvpn (pid $pid)"
+	while ps -p "$pid" >/dev/null 2>&1; do
+		[ $i -lt 20 ] || die "openvpn (pid $pid) did not exit; force it with: sudo kill -9 $pid"
+		sleep 0.5
+		i=$((i + 1))
+	done
+	say "disconnected from $PROFILE"
+}
+
+cmd_status() {
+	local state pid iface addr server since
+	resolve_profile
+	state=$(conn_state)
+	if [ "$QUIET" != 1 ]; then
+		printf 'state:     %s\n' "$state"
+		printf 'profile:   %s\n' "$PROFILE"
+		if [ "$state" != disconnected ]; then
+			pid=$(running_pid)
+			printf 'pid:       %s\n' "$pid"
+		fi
+		if [ "$state" = connected ]; then
+			iface=$(log_interface)
+			addr=$(iface_address "$iface")
+			server=$(log_server)
+			since=$(log_since)
+			[ -z "$iface" ] || printf 'interface: %s\n' "$iface"
+			[ -z "$addr" ] || printf 'address:   %s\n' "$addr"
+			[ -z "$server" ] || printf 'server:    %s\n' "$server"
+			[ -z "$since" ] || printf 'since:     %s\n' "$since"
+		fi
+	fi
+	case $state in
+	connected) return 0 ;;
+	connecting) return "$EX_CONNECTING" ;;
+	*) return "$EX_DOWN" ;;
+	esac
+}
+
+cmd_log() {
+	resolve_profile
+	[ -r "$LOG" ] || die "no log for $PROFILE (logs are created on connect and cleared at restart)"
+	if [ "$FOLLOW" = 1 ]; then
+		exec tail -n "${LINES:-10}" -f "$LOG"
+	elif [ -n "$LINES" ]; then
+		exec tail -n "$LINES" "$LOG"
+	else
+		exec cat "$LOG"
+	fi
+}
+
+# Prints why SRC cannot be used as a profile, or nothing if it can.
+profile_problem() {
+	if [ ! -f "$1" ] || [ ! -r "$1" ]; then
+		echo "cannot read $1"
+	elif ! grep -Eq '^[[:space:]]*remote[[:space:]]' "$1"; then
+		echo "$1 does not look like an OpenVPN client profile (it has no 'remote' line)"
+	fi
+}
+
+# Copies SRC over the current profile (set_profile first).
+install_profile() {
+	local src=$1 problem tmp
+	problem=$(profile_problem "$src")
+	[ -z "$problem" ] || die "$problem"
+	ensure_config_dir || die "cannot create $CONFIG_DIR"
+	tmp=$(mktemp "$CONFIG_DIR/.profile.XXXXXX") || die "cannot write to $CONFIG_DIR"
+	if ! tr -d '\r' <"$src" |
+		sed -E 's/^([[:space:]]*)ns-cert-type[[:space:]]+server[[:space:]]*$/\1remote-cert-tls server/' >"$tmp" ||
+		! chmod 600 "$tmp" || ! own_by_user "$tmp" || ! mv -f "$tmp" "$PROFILE_FILE"; then
+		rm -f "$tmp"
+		die "cannot write $PROFILE_FILE"
+	fi
+	if grep -Eq '^[[:space:]]*ns-cert-type[[:space:]]+server' "$src"; then
+		say "replaced 'ns-cert-type server' with 'remote-cert-tls server' (OpenVPN 2.5 removed ns-cert-type)"
+	fi
+}
+
+# Asks a yes/no question on the terminal. $2 is the default answer (y or n).
+ask_yn() {
+	local ans hint='[y/N]'
+	[ "$2" = y ] && hint='[Y/n]'
+	while :; do
+		read -r -p "$1 $hint " ans || die "cancelled"
+		case $ans in
+		'') [ "$2" = y ] && return 0 || return 1 ;;
+		[Yy] | [Yy][Ee][Ss]) return 0 ;;
+		[Nn] | [Nn][Oo]) return 1 ;;
+		esac
+	done
+}
+
+# Prompts until the user gives a usable .ovpn path. Accepts ~, quotes and the
+# backslash escapes Terminal adds when a file is dragged in; tab completes.
+ask_profile_path() {
+	local path problem
+	while :; do
+		# No -r: undo the backslash escapes Terminal adds to dragged-in paths.
+		# shellcheck disable=SC2162
+		read -e -p "Path to your .ovpn profile: " path || die "cancelled"
+		path=$(printf '%s' "$path" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+		case $path in
+		\"*\" | \'*\') path=${path#?} && path=${path%?} ;;
+		esac
+		# shellcheck disable=SC2088 # matching a literal ~ on purpose
+		case $path in
+		'~') path=$HOME ;;
+		'~/'*) path=$HOME/${path#'~/'} ;;
+		'') continue ;;
+		esac
+		problem=$(profile_problem "$path")
+		if [ -z "$problem" ]; then
+			printf '%s\n' "$path"
+			return 0
+		fi
+		printf '%s\n' "$problem" >&2
+	done
+}
+
+creds_set() {
+	local user=$USER_OPT pw pw2
+	if [ -t 0 ]; then
+		if [ -z "$user" ]; then
+			read -r -p "VPN username: " user || die "no username given"
+		fi
+		read -r -s -p "VPN password for $user: " pw || die "no password given"
+		echo >&2
+		read -r -s -p "Retype the VPN password: " pw2 || die "no password given"
+		echo >&2
+		[ "$pw" = "$pw2" ] || die "the passwords do not match"
+	else
+		[ -n "$user" ] || usage_error "creds set: -u is required when the password comes from standard input"
+		IFS= read -r pw || [ -n "$pw" ] || die "no password on standard input"
+	fi
+	[ -n "$user" ] || die "the username is empty"
+	[ -n "$pw" ] || die "the password is empty"
+	delete_creds
+	# Through stdin, so the password does not show up in ps(1).
+	printf 'add-generic-password -s %s -a %s -l %s -w %s %s\n' \
+		"$(sec_quote "$SERVICE")" "$(sec_quote "$user")" "$(sec_quote "vpn: $PROFILE")" \
+		"$(sec_quote "$pw")" "$(sec_quote "$KEYCHAIN")" |
+		security -i >/dev/null 2>&1
+	[ "$(stored_user)" = "$user" ] || die "could not save the credentials to $KEYCHAIN"
+	say "saved the credentials for $user to the System keychain (item '$SERVICE')"
+}
+
+autostart_enable() {
+	local tmp other arg
+	need_root
+	find_openvpn
+	[ -n "$(stored_user)" ] ||
+		die "no credentials stored for $PROFILE, and the boot-time job cannot ask; first run: sudo vpn creds set"
+	for other in "$LAUNCHD_DIR"/local.vpn.*.plist; do
+		if [ -e "$other" ] && [ "$other" != "$PLIST" ]; then
+			warn "autostart is also enabled for another profile: $other"
+		fi
+	done
+	tmp=$(mktemp "${TMPDIR:-/tmp}/vpn.plist.XXXXXX") || die "cannot create a temporary file"
+	{
+		cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$(xml_escape "$LABEL")</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>$(xml_escape "$ROOT_SCRIPT")</string>
+EOF
+		for arg in vpn foreground "$SERVICE" "$KEYCHAIN" "$LOG" "$PIDFILE" "$OPENVPN" "$PROFILE_FILE"; do
+			printf '\t\t<string>%s</string>\n' "$(xml_escape "$arg")"
+		done
+		cat <<EOF
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+</dict>
+</plist>
+EOF
+	} >"$tmp"
+	if ! plutil -lint -s "$tmp"; then
+		rm -f "$tmp"
+		die "generated an invalid launchd job (this is a bug)"
+	fi
+	if ! install -m 644 "$tmp" "$PLIST"; then
+		rm -f "$tmp"
+		die "cannot install $PLIST"
+	fi
+	rm -f "$tmp"
+	if [ "$(id -u)" = 0 ]; then
+		chown root:wheel "$PLIST" || die "cannot set the owner of $PLIST"
+	fi
+	say "autostart enabled: $PROFILE connects when the Mac starts"
+}
+
+autostart_disable() {
+	if [ -e "$PLIST" ]; then
+		need_root
+		rm -f "$PLIST" || die "cannot remove $PLIST"
+		say "autostart disabled for $PROFILE"
+	else
+		say "autostart is already disabled for $PROFILE"
+	fi
+}
+
+cmd_setup() {
+	local src=$POS1 problem name existing n user
+	[ -t 0 ] && [ -t 2 ] ||
+		die "setup is interactive; in scripts use: vpn profile add, sudo vpn creds set, sudo vpn autostart enable"
+	need_root
+
+	# 1. Profile
+	if [ -n "$src" ]; then
+		problem=$(profile_problem "$src")
+		[ -z "$problem" ] || die "$problem"
+	else
+		src=$(ask_profile_path)
+	fi
+	existing=$(list_profiles)
+	n=$(printf '%s' "$existing" | grep -c .)
+	if [ -n "$PROFILE_OPT" ]; then
+		name=$PROFILE_OPT
+	elif [ "$n" = 1 ] && ask_yn "Replace your existing profile '$existing' with this file?" y; then
+		name=$existing
+	else
+		name=$(name_from_file "$src")
+		valid_name "$name" || die "cannot make a profile name from '$src'; choose one with -p"
+	fi
+	set_profile "$name"
+	if [ -f "$PROFILE_FILE" ] && [ "$name" != "$existing" ]; then
+		ask_yn "Profile '$name' already exists. Replace it?" n || die "cancelled"
+	fi
+	install_profile "$src"
+	say "saved profile '$name' to $PROFILE_FILE"
+	PROFILE_OPT=$name # later steps act on this profile
+
+	# 2. Credentials
+	say "Next, your VPN login (stored in the System keychain)."
+	user=$(stored_user)
+	if [ -z "$user" ] || ask_yn "Credentials for '$user' are already stored. Replace them?" n; then
+		creds_set
+	fi
+
+	# 3. Autostart
+	if [ -e "$PLIST" ]; then
+		ask_yn "Keep connecting automatically when the Mac starts?" y || autostart_disable
+	elif ask_yn "Connect automatically when the Mac starts?" n; then
+		autostart_enable
+	fi
+
+	# 4. Connect
+	case $(conn_state) in
+	disconnected) ! ask_yn "Connect now?" y || cmd_connect ;;
+	*) say "already connected; to use the new profile, reconnect with: sudo vpn disconnect && sudo vpn connect" ;;
+	esac
+}
+
+cmd_profile() {
+	case ${POS1:-list} in
+	list) list_profiles ;;
+	add)
+		[ -n "$POS2" ] || usage_error "profile add needs an .ovpn file"
+		set_profile "${PROFILE_OPT:-$(name_from_file "$POS2")}"
+		[ ! -e "$PROFILE_FILE" ] ||
+			die "profile $PROFILE already exists; replace it with: vpn -p $PROFILE profile replace $POS2"
+		install_profile "$POS2"
+		say "added profile $PROFILE"
+		[ -n "$(stored_user)" ] || say "next: store your VPN login with: sudo vpn -p $PROFILE creds set"
+		;;
+	replace)
+		[ -n "$POS2" ] || usage_error "profile replace needs an .ovpn file"
+		resolve_profile
+		install_profile "$POS2"
+		say "replaced profile $PROFILE"
+		[ "$(conn_state)" = disconnected ] ||
+			say "the current connection still uses the old file; reconnect with: sudo vpn disconnect && sudo vpn connect"
+		;;
+	remove)
+		resolve_profile
+		[ "$(conn_state)" = disconnected ] || die "$PROFILE is connected; disconnect first with: sudo vpn disconnect"
+		if [ -e "$PLIST" ] || [ -n "$(stored_user)" ]; then need_root; fi
+		[ ! -e "$PLIST" ] || autostart_disable
+		! delete_creds || say "removed the credentials for $PROFILE"
+		rm -f "$PROFILE_FILE" || die "cannot remove $PROFILE_FILE"
+		say "removed profile $PROFILE"
+		;;
+	esac
+}
+
+cmd_creds() {
+	local user
+	resolve_profile
+	case $POS1 in
+	set)
+		need_root
+		creds_set
+		;;
+	show)
+		user=$(stored_user)
+		[ -n "$user" ] || die "no credentials stored for $PROFILE; add them with: sudo vpn creds set"
+		printf '%s\n' "$user"
+		;;
+	clear)
+		need_root
+		if delete_creds; then
+			say "removed the credentials for $PROFILE"
+		else
+			say "no credentials stored for $PROFILE"
+		fi
+		;;
+	esac
+}
+
+cmd_autostart() {
+	resolve_profile
+	case ${POS1:-status} in
+	enable)
+		autostart_enable
+		[ "$NOW" != 1 ] || cmd_connect
+		;;
+	disable)
+		autostart_disable
+		[ "$NOW" != 1 ] || cmd_disconnect
+		;;
+	status)
+		if [ -e "$PLIST" ]; then
+			[ "$QUIET" = 1 ] || echo enabled
+		else
+			[ "$QUIET" = 1 ] || echo disabled
+			return "$EX_DOWN"
+		fi
+		;;
+	esac
+}
+
+# ---------------------------------------------------------------- arguments
+
+QUIET=0 HELP=0 SHOW_VERSION=0 FOLLOW=0 NOW=0
+PROFILE_OPT='' TIMEOUT='' LINES='' USER_OPT=''
+USED=' ' NPOS=0 POS0='' POS1='' POS2='' ORIG_ARGS=''
+
+add_pos() {
+	case $NPOS in
+	0) POS0=$1 ;;
+	1) POS1=$1 ;;
+	2) POS2=$1 ;;
+	*) usage_error "too many arguments: $1" ;;
+	esac
+	NPOS=$((NPOS + 1))
+}
+
+set_opt() { # short-name value
+	case $1 in
+	p) PROFILE_OPT=$2 ;;
+	t) is_uint "$2" || usage_error "the timeout must be a whole number of seconds: $2"; TIMEOUT=$2 ;;
+	n) is_uint "$2" || usage_error "the line count must be a whole number: $2"; LINES=$2 ;;
+	u) USER_OPT=$2 ;;
+	esac
+	USED="$USED$1 "
+}
+
+parse_args() {
+	local rest c
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--)
+			shift
+			while [ $# -gt 0 ]; do add_pos "$1" && shift; done
+			break
+			;;
+		--profile=*) set_opt p "${1#*=}" ;;
+		--timeout=*) set_opt t "${1#*=}" ;;
+		--lines=*) set_opt n "${1#*=}" ;;
+		--user=*) set_opt u "${1#*=}" ;;
+		--profile | --timeout | --lines | --user)
+			[ $# -ge 2 ] || usage_error "option $1 needs a value"
+			case $1 in
+			--profile) set_opt p "$2" ;; --timeout) set_opt t "$2" ;;
+			--lines) set_opt n "$2" ;; --user) set_opt u "$2" ;;
+			esac
+			shift
+			;;
+		--quiet) QUIET=1 ;;
+		--help) HELP=1 ;;
+		--version) SHOW_VERSION=1 ;;
+		--follow) FOLLOW=1 USED="${USED}f " ;;
+		--now) NOW=1 USED="${USED}now " ;;
+		--*) usage_error "unknown option: $1" ;;
+		-?*)
+			rest=${1#-}
+			while [ -n "$rest" ]; do
+				c=${rest%"${rest#?}"}
+				rest=${rest#?}
+				case $c in
+				q) QUIET=1 ;;
+				h) HELP=1 ;;
+				V) SHOW_VERSION=1 ;;
+				f) FOLLOW=1 USED="${USED}f " ;;
+				p | t | n | u)
+					if [ -n "$rest" ]; then
+						set_opt "$c" "$rest"
+						rest=
+					elif [ $# -ge 2 ]; then
+						set_opt "$c" "$2"
+						shift
+					else
+						usage_error "option -$c needs a value"
+					fi
+					;;
+				*) usage_error "unknown option: -$c" ;;
+				esac
+			done
+			;;
+		*) add_pos "$1" ;;
+		esac
+		shift
+	done
+}
+
+# Rejects options that do not apply to the command.
+check_opts() { # allowed-option-names...
+	local used ok a
+	for used in $USED; do
+		[ "$used" = p ] && continue
+		ok=0
+		for a in "$@"; do [ "$used" = "$a" ] && ok=1; done
+		if [ $ok = 0 ]; then
+			case $used in
+			now) usage_error "option --$used does not apply to '$POS0${POS1:+ $POS1}'" ;;
+			*) usage_error "option -$used does not apply to '$POS0${POS1:+ $POS1}'" ;;
+			esac
+		fi
+	done
+}
+
+check_npos() { # max
+	[ "$NPOS" -le "$1" ] || usage_error "too many arguments for '$POS0'"
+}
+
+main() {
+	local a
+	for a in "$@"; do ORIG_ARGS="$ORIG_ARGS $(printf '%q' "$a")"; done
+	parse_args "$@"
+	if [ "$SHOW_VERSION" = 1 ]; then
+		echo "vpn $VERSION"
+		return 0
+	fi
+	if [ "$POS0" = help ]; then
+		HELP=1 POS0=$POS1 POS1='' NPOS=$((NPOS > 0 ? NPOS - 1 : 0))
+	fi
+	if [ -z "$POS0" ]; then
+		if [ "$HELP" = 1 ]; then
+			help_main
+			return 0
+		fi
+		help_main >&2
+		return "$EX_USAGE"
+	fi
+	case $POS0 in
+	connect | disconnect | status | log | setup | profile | creds | autostart) ;;
+	*) usage_error "unknown command: $POS0" ;;
+	esac
+	if [ "$HELP" = 1 ]; then
+		"help_$POS0"
+		return 0
+	fi
+
+	case $POS0 in
+	connect) check_npos 1 && check_opts t ;;
+	disconnect | status) check_npos 1 && check_opts ;;
+	log) check_npos 1 && check_opts f n ;;
+	setup) check_npos 2 && check_opts t ;;
+	profile)
+		case $POS1 in
+		add | replace) check_npos 3 ;;
+		list | remove | '') check_npos 2 ;;
+		*) usage_error "unknown profile subcommand: $POS1" ;;
+		esac
+		check_opts
+		;;
+	creds)
+		case $POS1 in
+		set) check_opts u ;;
+		show | clear) check_opts ;;
+		'') usage_error "creds needs a subcommand: set, show or clear" ;;
+		*) usage_error "unknown creds subcommand: $POS1" ;;
+		esac
+		check_npos 2
+		;;
+	autostart)
+		case $POS1 in
+		enable) check_opts now t ;;
+		disable) check_opts now ;;
+		status | '') check_opts ;;
+		*) usage_error "unknown autostart subcommand: $POS1" ;;
+		esac
+		check_npos 2
+		;;
+	esac
+
+	"cmd_$POS0"
+}
+
+main "$@"
