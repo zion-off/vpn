@@ -38,9 +38,18 @@ fail() {
 	exit 1
 }
 mkdir -p "${log%/*}" "${pidfile%/*}" || exit 1
-rm -f "$log" "$pidfile"
-# openvpn would create the log as root-only; give it to the profile's owner.
-: >"$log" && chmod 600 "$log" && chown "$(stat -f %u "$profile")" "$log" 2>/dev/null
+rm -f "$pidfile"
+# Keep the logs of the last five connections as LOG.1 to LOG.5, so that
+# restarts and drops can still be looked at after a reconnect.
+i=4
+while [ "$i" -ge 1 ]; do
+	[ ! -f "$log.$i" ] || mv -f "$log.$i" "$log.$((i + 1))"
+	i=$((i - 1))
+done
+[ ! -f "$log" ] || mv -f "$log" "$log.1"
+# openvpn would create the log as root-only; give it to the profile owner.
+owner=$(stat -f %u "$profile" 2>/dev/null)
+: >"$log" && chmod 600 "$log" && chown "$owner" "$log" 2>/dev/null
 set -- --config "$profile" --log-append "$log" --writepid "$pidfile"
 if [ "$mode" = daemon ]; then
 	set -- "$@" --daemon vpn
@@ -615,7 +624,7 @@ cmd_status() {
 
 cmd_log() {
 	resolve_profile
-	[ -r "$LOG" ] || die "no log for $PROFILE (logs are created on connect and cleared at restart)"
+	[ -r "$LOG" ] || die "no log for $PROFILE (logs are created on connect; earlier ones are kept as $LOG.1 to .5)"
 	if [ "$FOLLOW" = 1 ]; then
 		exec tail -n "${LINES:-10}" -f "$LOG"
 	elif [ -n "$LINES" ]; then
