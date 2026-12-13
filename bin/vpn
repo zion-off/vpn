@@ -29,9 +29,11 @@ LAUNCHD_DIR=${VPN_LAUNCHD_DIR:-/Library/LaunchDaemons}
 # from the keychain itself and hands them to openvpn on stdin, so the password
 # never touches the disk or a command line.
 # Arguments: mode(daemon|foreground) service keychain log pidfile openvpn profile
+# [statusfile]. The status file is optional so that launchd jobs written by an
+# older version, which pass seven arguments, keep working.
 ROOT_SCRIPT=$(cat <<'EOF'
 set -u
-mode=$1 service=$2 keychain=$3 log=$4 pidfile=$5 openvpn=$6 profile=$7
+mode=$1 service=$2 keychain=$3 log=$4 pidfile=$5 openvpn=$6 profile=$7 statusfile=${8:-}
 fail() {
 	printf 'vpn: %s\n' "$1" >&2
 	if [ "$mode" = daemon ]; then printf 'vpn: %s\n' "$1" >>"$log"; fi
@@ -51,6 +53,13 @@ done
 owner=$(stat -f %u "$profile" 2>/dev/null)
 : >"$log" && chmod 600 "$log" && chown "$owner" "$log" 2>/dev/null
 set -- --config "$profile" --log-append "$log" --writepid "$pidfile"
+if [ -n "$statusfile" ]; then
+	# openvpn rewrites this file every two seconds with its byte counters; vpn
+	# monitor and vpn doctor read them to tell whether the server is still
+	# sending anything.
+	: >"$statusfile" && chmod 644 "$statusfile" && chown "$owner" "$statusfile" 2>/dev/null
+	set -- "$@" --status "$statusfile" 2
+fi
 if [ "$mode" = daemon ]; then
 	set -- "$@" --daemon vpn
 else
@@ -99,7 +108,7 @@ Commands:
   status              show the connection state and whether traffic flows
   events              list restarts and reconnects, with the reason
   log                 print the OpenVPN log
-  monitor             live graph of download and upload speed
+  monitor             live graph of download and upload speed, with stall alerts
   setup [file]        guided first-time setup: profile, login, autostart
   profile add|replace|list|remove
                       manage profiles (copies of your .ovpn files)
@@ -208,6 +217,15 @@ received and sent ('-' while the tunnel is down).
 
 Exits 3 if not connected. If the tunnel drops while running, the charts show
 the gap and continue when it comes back.
+
+If the server stops sending anything while the tunnel still looks connected,
+the header turns into 'STALLED' with how long it has been quiet and when
+openvpn will give up and restart. This uses the byte counters openvpn keeps
+for the link; connections started by an older vpn have none, so there a stall
+is only guessed from data going out but nothing coming back.
+
+When piped, a sixth column gives the seconds the server has been silent ('-'
+if unknown).
 
 Options:
   -i, --interval seconds  time between samples (default 1)
@@ -369,6 +387,7 @@ set_profile() {
 	SERVICE=vpn/$name
 	LOG=$STATE_DIR/$name.log
 	PIDFILE=$STATE_DIR/$name.pid
+	STATUS_FILE=$STATE_DIR/$name.status
 	LABEL=local.vpn.$name
 	PLIST=$LAUNCHD_DIR/$LABEL.plist
 }
@@ -516,6 +535,11 @@ log_first_up() {
 		grep -Eo '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}'
 }
 
+# The seconds from the server's "Timers: ping N, ping-restart M" line.
+log_timer() { # ping | ping-restart
+	grep -Eo "$1 [0-9]+" "$LOG" 2>/dev/null | grep -E "^$1 " | tail -n 1 | cut -d' ' -f2
+}
+
 # The address on the other end of the tunnel, used to check that traffic flows.
 tunnel_gateway() {
 	local g
@@ -536,6 +560,17 @@ probe_host() {
 		/packets transmitted/ { s = $1; r = $4 }
 		/round-trip/ { split($4, a, "/"); avg = a[2] }
 		END { printf "%d %d %s\n", s, r, (avg == "" ? "-" : avg) }'
+}
+
+# openvpn counts every byte it reads from the server in its status file, so
+# this number stops growing when the server goes quiet. Prints it, or fails
+# if there is no recent status file (connection started by an older vpn).
+link_read_bytes() {
+	local m
+	[ -r "$STATUS_FILE" ] || return 1
+	m=$(stat -f %m "$STATUS_FILE" 2>/dev/null) || return 1
+	[ $(($(date +%s) - m)) -le 10 ] || return 1
+	awk -F, '/^TCP\/UDP read bytes/ { print $2; f = 1 } END { exit !f }' "$STATUS_FILE"
 }
 
 # Text for security(1)'s interactive mode: quote and escape \ and ".
@@ -648,7 +683,7 @@ function section(arrow, name, hist, now, total, color,    n, v, i, start, max, s
 }
 BEGIN {
 	split("▁ ▂ ▃ ▄ ▅ ▆ ▇", B, " ")
-	out = "\033[H" line("  " fit(header, width)) line("")
+	out = "\033[H" line("  " alert fit(header, width) (alert != "" ? off : "")) line("")
 	out = out section("↓", "download", rx_hist, rx_now, rx_total, cdown) line("")
 	out = out section("↑", "upload", tx_hist, tx_now, tx_total, cup) line("")
 	out = out line("  " dim footer off)
@@ -668,9 +703,9 @@ iface_counters() {
 # Sets the escape sequences for the chart: series colors only on a color
 # terminal; text keeps the terminal's own colors.
 monitor_colors() {
-	C_DOWN='' C_UP='' C_DIM='' C_OFF=''
+	C_DOWN='' C_UP='' C_DIM='' C_OFF='' C_ALERT=''
 	[ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ] || return 0
-	C_DIM=$'\033[2m' C_OFF=$'\033[0m'
+	C_DIM=$'\033[2m' C_OFF=$'\033[0m' C_ALERT=$'\033[1;31m'
 	case ${COLORTERM:-} in
 	truecolor | 24bit) C_DOWN=$'\033[38;2;51;140;237m' C_UP=$'\033[38;2;231;102;36m' ;;
 	*) C_DOWN=$'\033[38;5;33m' C_UP=$'\033[38;5;166m' ;;
@@ -707,7 +742,7 @@ cmd_connect() {
 		warn "OpenVPN Connect is running; if it is connected too, the two will fight over routes"
 	fi
 	/bin/sh -c "$ROOT_SCRIPT" vpn daemon \
-		"$SERVICE" "$KEYCHAIN" "$LOG" "$PIDFILE" "$OPENVPN" "$PROFILE_FILE" ||
+		"$SERVICE" "$KEYCHAIN" "$LOG" "$PIDFILE" "$OPENVPN" "$PROFILE_FILE" "$STATUS_FILE" ||
 		exit "$EX_ERR" # the reason is already on stderr
 	wait_connected
 }
@@ -811,6 +846,8 @@ cmd_monitor() {
 	local interval=${INTERVAL:-1} count=${LINES:-0} samples=0 tty=0
 	local state iface piface='' c rx tx prx='' ptx='' drx dtx since since_s='' addr
 	local header size rows cols width height shown key now_rx now_tx max_hist=500
+	local lb plb='' last_change=0 now silent stalled rtxt='' ping_s restart_s stall_after
+	local nogrow=0 tick=0 sn left
 	local -a hist_rx hist_tx
 	resolve_profile
 	if [ "$(conn_state)" = disconnected ]; then
@@ -825,6 +862,9 @@ cmd_monitor() {
 		trap monitor_restore EXIT
 		trap 'exit 0' INT TERM
 	fi
+	ping_s=$(log_timer ping) restart_s=$(log_timer ping-restart)
+	: "${ping_s:=10}" "${restart_s:=120}"
+	stall_after=$((ping_s * 2))
 	while :; do
 		state=$(conn_state)
 		iface=${VPN_INTERFACE:-$(log_interface)}
@@ -839,6 +879,39 @@ cmd_monitor() {
 		else
 			drx=- dtx=- prx='' ptx=''
 		fi
+		# How long has the server been silent? It sends a keepalive every ping_s
+		# seconds even when idle, so a long silence means the tunnel is stalled
+		# although openvpn still says connected.
+		now=$(date +%s)
+		silent=- stalled=0
+		if [ "$state" = connected ]; then
+			if lb=$(link_read_bytes); then
+				if [ "$lb" != "$plb" ]; then
+					plb=$lb last_change=$now
+				fi
+				silent=$((now - last_change))
+				nogrow=0
+			else
+				plb=''
+				# Older connections have no counters; guess from the tunnel itself.
+				if [ "$samples" -gt 0 ] && [ "$drx" != - ] && [ "$drx" -eq 0 ] && [ "$dtx" -gt 0 ]; then
+					nogrow=$((nogrow + interval))
+				else
+					nogrow=0
+				fi
+				silent=$nogrow
+			fi
+			[ "$silent" -lt "$stall_after" ] || stalled=1
+		else
+			plb='' last_change=$now nogrow=0
+		fi
+		if [ $((tick % 15)) -eq 0 ]; then # the restart count changes slowly
+			IFS=$'\t' read -r sn _ _ <<<"$(restart_summary "$(hours_ago 1)")"
+			rtxt=''
+			[ "${sn:-0}" -eq 0 ] || rtxt=" · $sn restarts in the last hour"
+		fi
+		tick=$((tick + 1))
+
 		if [ "$samples" -gt 0 ] || [ "$drx" = - ]; then # skip the 0 before the first rate
 			hist_rx[${#hist_rx[@]}]=$drx
 			hist_tx[${#hist_tx[@]}]=$dtx
@@ -861,11 +934,21 @@ cmd_monitor() {
 			connected)
 				[ -n "$since_s" ] || since_s=$(date -j -f '%Y-%m-%d %H:%M:%S' "$(log_since)" +%s 2>/dev/null)
 				addr=$(iface_address "$iface")
-				header="$PROFILE · connected${since_s:+ $(fmt_duration $(($(date +%s) - since_s)))} · $iface${addr:+ · $addr}"
+				header="$PROFILE · connected${since_s:+ $(fmt_duration $(($(date +%s) - since_s)))}$rtxt · $iface${addr:+ · $addr}"
+				if [ $stalled = 1 ]; then
+					left=$((restart_s - silent))
+					if [ -n "$plb" ]; then
+						header="$PROFILE · STALLED ${silent}s, nothing from the server"
+						if [ "$left" -gt 0 ]; then header="$header · restart in ${left}s"; else header="$header · restarting"; fi
+					else
+						header="$PROFILE · STALLED ${silent}s, data goes out but nothing comes back"
+					fi
+					header="$header$rtxt · $iface"
+				fi
 				;;
 			connecting)
 				since_s=''
-				header="$PROFILE · connecting${iface:+ · $iface}"
+				header="$PROFILE · connecting$rtxt${iface:+ · $iface}"
 				;;
 			*)
 				since_s=''
@@ -883,9 +966,10 @@ cmd_monitor() {
 				-v rx_now="$now_rx" -v tx_now="$now_tx" \
 				-v rx_total="${prx:--}" -v tx_total="${ptx:--}" \
 				-v cdown="$C_DOWN" -v cup="$C_UP" -v dim="$C_DIM" -v off="$C_OFF" \
+				-v alert="$([ $stalled = 1 ] && printf '%s' "$C_ALERT")" \
 				"$MONITOR_AWK"
 		elif [ "$samples" -gt 0 ]; then
-			printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$drx" "$dtx" "${prx:--}" "${ptx:--}"
+			printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$drx" "$dtx" "${prx:--}" "${ptx:--}" "$silent"
 		fi
 
 		samples=$((samples + 1))
@@ -1021,7 +1105,7 @@ autostart_enable() {
 		<string>-c</string>
 		<string>$(xml_escape "$ROOT_SCRIPT")</string>
 EOF
-		for arg in vpn foreground "$SERVICE" "$KEYCHAIN" "$LOG" "$PIDFILE" "$OPENVPN" "$PROFILE_FILE"; do
+		for arg in vpn foreground "$SERVICE" "$KEYCHAIN" "$LOG" "$PIDFILE" "$OPENVPN" "$PROFILE_FILE" "$STATUS_FILE"; do
 			printf '\t\t<string>%s</string>\n' "$(xml_escape "$arg")"
 		done
 		cat <<EOF
