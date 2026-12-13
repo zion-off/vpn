@@ -7,7 +7,7 @@
 set -u
 set -o pipefail
 
-readonly VERSION=0.1.0
+readonly VERSION=0.2.0
 readonly PROG=vpn
 
 # Exit statuses. Documented under EXIT STATUS in vpn(1).
