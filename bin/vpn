@@ -96,7 +96,7 @@ Connect to OpenVPN profiles from the command line.
 Commands:
   connect             connect in the background and wait until connected
   disconnect          disconnect
-  status              show the connection state
+  status              show the connection state and whether traffic flows
   events              list restarts and reconnects, with the reason
   log                 print the OpenVPN log
   monitor             live graph of download and upload speed
@@ -154,6 +154,13 @@ Usage: vpn status
 Print the connection state as 'key: value' lines. Exits 0 when connected,
 3 when disconnected and 4 while connecting, so 'vpn -q status' works in
 scripts.
+
+Besides the state it shows when the connection first came up ('since'), when
+it last came back up after a restart ('last up'), how often openvpn restarted
+in the last hour and why ('restarts'), and whether the other end of the tunnel
+answers a ping ('tunnel'). 'connected' only means that openvpn finished its
+handshake; a 'tunnel' line saying there is no reply means that traffic is not
+getting through.
 EOF
 }
 
@@ -491,6 +498,46 @@ log_events() {
 	awk "$EVENTS_AWK" $files
 }
 
+# Prints "count last-time last-detail" for the restarts since a time given
+# as "YYYY-MM-DD HH:MM:SS"; the time is optional. The last two are '-' if
+# there are none.
+restart_summary() {
+	log_events | awk -F'\t' -v since="${1:-}" '
+		$2 == "restart" && $1 >= since { n++; t = $1; d = $3 }
+		END { printf "%d\t%s\t%s\n", n, (n ? t : "-"), (n ? d : "-") }'
+}
+
+hours_ago() { date -v-"$1"H '+%Y-%m-%d %H:%M:%S'; }
+
+# The time of the first "Initialization Sequence Completed" in the current log:
+# when this connection first came up. log_since is the latest one.
+log_first_up() {
+	grep 'Initialization Sequence Completed' "$LOG" 2>/dev/null | head -n 1 |
+		grep -Eo '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}'
+}
+
+# The address on the other end of the tunnel, used to check that traffic flows.
+tunnel_gateway() {
+	local g
+	if [ -n "${VPN_PROBE_HOST:-}" ]; then
+		printf '%s\n' "$VPN_PROBE_HOST"
+		return
+	fi
+	g=$(grep -Eo 'route-gateway [0-9.]+' "$LOG" 2>/dev/null | tail -n 1 | cut -d' ' -f2)
+	[ -n "$g" ] ||
+		g=$(grep -Eo 'add net [0-9.]+: gateway [0-9.]+' "$LOG" 2>/dev/null | tail -n 1 | sed 's/.*gateway //')
+	printf '%s\n' "$g"
+}
+
+# Pings a host and prints "sent received average-ms" ('-' if no reply).
+# Arguments: host count interval-seconds wait-ms
+probe_host() {
+	ping -c "$2" -i "$3" -W "$4" -q "$1" 2>/dev/null | awk '
+		/packets transmitted/ { s = $1; r = $4 }
+		/round-trip/ { split($4, a, "/"); avg = a[2] }
+		END { printf "%d %d %s\n", s, r, (avg == "" ? "-" : avg) }'
+}
+
 # Text for security(1)'s interactive mode: quote and escape \ and ".
 sec_quote() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
 
@@ -683,7 +730,7 @@ cmd_disconnect() {
 }
 
 cmd_status() {
-	local state pid iface addr server since
+	local state pid iface addr server since first gw n lt ld sent recv avg
 	resolve_profile
 	state=$(conn_state)
 	if [ "$QUIET" != 1 ]; then
@@ -697,11 +744,32 @@ cmd_status() {
 			iface=$(log_interface)
 			addr=$(iface_address "$iface")
 			server=$(log_server)
+			first=$(log_first_up)
 			since=$(log_since)
 			[ -z "$iface" ] || printf 'interface: %s\n' "$iface"
 			[ -z "$addr" ] || printf 'address:   %s\n' "$addr"
 			[ -z "$server" ] || printf 'server:    %s\n' "$server"
-			[ -z "$since" ] || printf 'since:     %s\n' "$since"
+			[ -z "$first" ] || printf 'since:     %s\n' "$first"
+			[ -z "$since" ] || [ "$since" = "$first" ] || printf 'last up:   %s\n' "$since"
+		fi
+		if [ "$state" != disconnected ]; then
+			IFS=$'\t' read -r n lt ld <<<"$(restart_summary "$(hours_ago 1)")"
+			if [ "${n:-0}" -gt 0 ]; then
+				printf 'restarts:  %s in the last hour; last at %s: %s\n' "$n" "${lt#* }" "$ld"
+			fi
+		fi
+		if [ "$state" = connected ]; then
+			gw=$(tunnel_gateway)
+			if [ -n "$gw" ]; then
+				read -r sent recv avg <<<"$(probe_host "$gw" 2 0.3 800)"
+				if [ "${recv:-0}" -ge "${sent:-1}" ]; then
+					printf 'tunnel:    ok; %s replied %s/%s, %s ms\n' "$gw" "$recv" "$sent" "$avg"
+				elif [ "${recv:-0}" -gt 0 ]; then
+					printf 'tunnel:    degraded; %s replied only %s/%s\n' "$gw" "$recv" "$sent"
+				else
+					printf 'tunnel:    no reply from %s; the tunnel is stalled, or the gateway ignores ping\n' "$gw"
+				fi
+			fi
 		fi
 	fi
 	case $state in
