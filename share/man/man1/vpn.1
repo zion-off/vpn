@@ -1,4 +1,4 @@
-.Dd November 29, 2026
+.Dd December 13, 2026
 .Dt VPN 1
 .Os macOS
 .Sh NAME
@@ -18,6 +18,10 @@
 .Op Fl t Ar seconds
 .Nm sudo vpn disconnect
 .Nm vpn status
+.Nm vpn events
+.Op Fl n Ar count
+.Nm vpn doctor
+.Op Fl n Ar seconds
 .Nm vpn log
 .Op Fl f
 .Op Fl n Ar lines
@@ -90,11 +94,68 @@ and when running
 .Cm pid ,
 .Cm interface ,
 .Cm address ,
-.Cm server
-and
-.Cm since .
+.Cm server ,
+.Cm since
+(when the connection first came up),
+.Cm last up
+(when it last came back after a restart, if different),
+.Cm restarts
+(how many times
+.Xr openvpn 8
+restarted in the last hour, and why) and
+.Cm tunnel .
+The last one pings the far end of the tunnel and reports whether it answers.
+.Cm connected
+only means that the handshake finished, so a
+.Cm tunnel
+line saying there is no reply tells you that traffic is not getting through,
+although some gateways simply ignore ping; use
+.Nm vpn doctor
+to find out which.
 The exit status also reports the state; see
 .Sx EXIT STATUS .
+With
+.Fl q
+nothing is printed and nothing is pinged.
+.It Nm vpn events Op Fl n Ar count
+List what happened to the connection, oldest first: each start, each time the
+tunnel came up, and each restart with its reason, such as
+.Ql ping-restart: nothing received from the server for 120s .
+The logs of the last five connections are kept, so the history survives
+reconnects, but not a reboot.
+Prints the last
+.Ar count
+events (default 30).
+On a terminal the output is a table; when piped it is tab-separated: time,
+kind and detail.
+The kinds are
+.Cm started ,
+.Cm connected ,
+.Cm restart ,
+.Cm auth-failed
+and
+.Cm stopped .
+.It Nm vpn doctor Op Fl n Ar seconds
+Watch a connected tunnel and say what is wrong with it.
+For
+.Ar seconds
+(default: the server's keepalive interval plus 8, at least 12) it pings the
+router on the path to the VPN server, the internet outside the tunnel
+.Pq 1.1.1.1
+and the far end of the tunnel, all at the same time, and watches the byte
+counter that
+.Xr openvpn 8
+keeps for data read from the server.
+It also looks at the restart history.
+From this it tells a local network problem from a stalled tunnel, where the
+internet works but nothing comes back through the tunnel and the server has
+gone silent, from a healthy one.
+When the tunnel is stalled and keeps restarting while your own network is
+clean, it says that the problem is on the server side.
+Exits 0 if the tunnel looks healthy, 5 if a problem was found.
+Byte counters exist only for connections started by this version of
+.Nm ;
+for older ones the verdict relies on the pings alone.
 .It Nm vpn log Oo Fl f Oc Op Fl n Ar lines
 Print the OpenVPN log of the current or last connection.
 .Fl f
@@ -123,6 +184,20 @@ while the tunnel is down.
 Exits 3 if not connected.
 If the tunnel drops while running, the charts mark the gap with dots and
 continue when it comes back.
+.Pp
+If the server stops sending anything while openvpn still says connected, which
+is what a dropped session looks like, the header turns red and reads
+.Ql STALLED ,
+with how long the server has been silent and how soon openvpn gives up and
+restarts.
+The server sends a keepalive every few seconds even when you are idle, so
+silence for twice that long is flagged.
+Connections started by an older version have no counters; for them a stall is
+guessed from data going out while nothing comes in.
+The header also shows how many restarts there were in the last hour.
+.Pp
+When piped, a sixth column gives the seconds the server has been silent
+.Pq Ql - No if unknown .
 Colors follow
 .Ev COLORTERM
 and are turned off by
@@ -204,7 +279,11 @@ waits for the tunnel.
 .It Fl f , Fl -follow
 Follow the log.
 .It Fl n Ar lines , Fl -lines Ns = Ns Ar lines
-Number of log lines to print.
+Number of log lines to print, or of events for
+.Cm events ,
+or the seconds
+.Cm doctor
+watches.
 .It Fl n Ar count , Fl -count Ns = Ns Ar count
 Number of samples
 .Cm monitor
@@ -264,6 +343,19 @@ and
 If set,
 .Cm monitor
 draws without colors.
+.It Ev VPN_PROBE_HOST
+Address to ping to check the tunnel, in
+.Cm status
+and
+.Cm doctor .
+Defaults to the tunnel gateway the server pushed.
+Set it to a host behind the VPN if the gateway ignores ping.
+.It Ev VPN_DOCTOR_INTERNET
+Address
+.Cm doctor
+pings to check your internet connection outside the tunnel.
+Defaults to
+.Ql 1.1.1.1 .
 .It Ev VPN_STATE_DIR , VPN_KEYCHAIN , VPN_LAUNCHD_DIR , VPN_ALLOW_NONROOT , VPN_INTERFACE
 For testing: override the state directory, keychain and launchd directory
 listed under
@@ -279,8 +371,22 @@ read a given network interface.
 .It Pa ~/.config/vpn/ Ns Ar profile Ns Pa .ovpn
 Profiles, readable only by their owner.
 .It Pa /var/run/vpn/ Ns Ar profile Ns Pa .log
-OpenVPN log, owned by the profile's owner.
-Cleared at restart.
+OpenVPN log of the current or last connection, owned by the profile's owner.
+Each connect starts a new one and keeps the previous five as
+.Pa .log.1
+to
+.Pa .log.5 ;
+.Cm events
+reads them all.
+All are lost at reboot.
+.It Pa /var/run/vpn/ Ns Ar profile Ns Pa .status
+Byte counters that
+.Xr openvpn 8
+rewrites every two seconds while connected.
+.Cm monitor
+and
+.Cm doctor
+read them.
 .It Pa /var/run/vpn/ Ns Ar profile Ns Pa .pid
 Process ID of the running
 .Xr openvpn 8 .
@@ -304,15 +410,21 @@ Error.
 .It 2
 Invalid usage.
 .It 3
-.Cm status
+.Cm status ,
+.Cm doctor
 and
 .Cm monitor :
 disconnected;
 .Cm autostart status :
 disabled.
 .It 4
-.Cm status :
+.Cm status
+and
+.Cm doctor :
 connecting.
+.It 5
+.Cm doctor :
+a problem was found.
 .It 77
 Needs root; rerun with
 .Xr sudo 8 .
@@ -338,6 +450,10 @@ $ sudo vpn disconnect
 Watch traffic, or log it to a file:
 .Dl $ vpn monitor
 .Dl $ vpn monitor > traffic.tsv
+.Pp
+The connection keeps dropping; find out why:
+.Dl $ vpn events
+.Dl $ vpn doctor
 .Pp
 Run something only while connected:
 .Dl $ vpn -q status && ssh internal-host
