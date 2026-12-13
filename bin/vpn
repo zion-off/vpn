@@ -97,6 +97,7 @@ Commands:
   connect             connect in the background and wait until connected
   disconnect          disconnect
   status              show the connection state
+  events              list restarts and reconnects, with the reason
   log                 print the OpenVPN log
   monitor             live graph of download and upload speed
   setup [file]        guided first-time setup: profile, login, autostart
@@ -153,6 +154,25 @@ Usage: vpn status
 Print the connection state as 'key: value' lines. Exits 0 when connected,
 3 when disconnected and 4 while connecting, so 'vpn -q status' works in
 scripts.
+EOF
+}
+
+help_events() {
+	cat <<EOF
+Usage: vpn events [-n count]
+
+List what happened to the connection, oldest first: when openvpn started,
+when the tunnel came up, and every restart with its reason, for example
+'ping-restart: nothing received from the server for 120s'. The logs of the
+last five connections are kept, so the history survives reconnects (but not a
+reboot).
+
+On a terminal the output is a table; when piped it is tab-separated: time,
+kind, detail. The kinds are started, connected, restart, auth-failed and
+stopped.
+
+Options:
+  -n, --lines count  show only the last count events (default 30)
 EOF
 }
 
@@ -402,6 +422,75 @@ log_since() {
 		grep -Eo '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}'
 }
 
+# The log files of this profile that exist, oldest first: LOG.5 ... LOG.1, LOG.
+log_files() {
+	local i=5
+	while [ $i -ge 1 ]; do
+		[ ! -f "$LOG.$i" ] || printf '%s\n' "$LOG.$i"
+		i=$((i - 1))
+	done
+	[ ! -f "$LOG" ] || printf '%s\n' "$LOG"
+}
+
+# Reads OpenVPN logs (file names as arguments) and prints one tab-separated
+# line per notable event: time, kind, detail. Kinds: started, connected,
+# restart, auth-failed, stopped.
+EVENTS_AWK=$(cat <<'EOF'
+function flush() {
+	if (pend != "") { print pend; pend = "" }
+}
+function emit(ts, kind, detail) {
+	flush()
+	if (kind == "connected") pend = ts "\tconnected\t" detail
+	else print ts "\t" kind "\t" detail
+}
+BEGIN { pingrestart = 120 }
+/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9] / {
+	ts = substr($0, 1, 19)
+	msg = substr($0, 21)
+	if (msg ~ /^OpenVPN [0-9]/) {
+		split(msg, w, " ")
+		emit(ts, "started", "openvpn " w[2])
+	} else if (msg ~ /^Timers: /) {
+		if (match(msg, /ping-restart [0-9]+/)) pingrestart = substr(msg, RSTART + 13, RLENGTH - 13)
+	} else if (msg ~ /Peer Connection Initiated with /) {
+		server = msg
+		sub(/.*Peer Connection Initiated with /, "", server)
+		sub(/^\[AF_INET6?\]/, "", server)
+	} else if (msg ~ /^Initialization Sequence Completed/) {
+		emit(ts, "connected", server != "" ? "server " server : "")
+	} else if (msg ~ /peer-id: [0-9]+/) {
+		if (pend != "" && match(msg, /peer-id: [0-9]+/)) pend = pend ", peer-id " substr(msg, RSTART + 9, RLENGTH - 9)
+	} else if (msg ~ /^SIG(USR1|HUP)\[[a-z]+,[^]]*\] received/) {
+		match(msg, /\[[a-z]+,[^]]*\]/)
+		r = substr(msg, RSTART + 1, RLENGTH - 2)
+		sub(/^[a-z]+,/, "", r)
+		if (r == "ping-restart") r = "ping-restart: nothing received from the server for " pingrestart "s"
+		else if (r == "connection-reset") r = "connection reset by the network or the server"
+		else if (r == "tls-error") r = "TLS handshake failed"
+		else if (r == "") r = "restart requested"
+		emit(ts, "restart", r)
+	} else if (msg ~ /AUTH_FAILED/) {
+		emit(ts, "auth-failed", "the server rejected the username or password")
+	} else if (msg ~ /^SIG(TERM|INT)\[/) {
+		emit(ts, "stopped", "openvpn was told to exit")
+	}
+}
+END { flush() }
+EOF
+)
+
+# Prints the events of every kept log, oldest first (see EVENTS_AWK).
+log_events() {
+	# Split on newlines only: callers such as 'IFS=<tab> read' have a different
+	# IFS in effect while this runs.
+	local IFS=$'\n' files
+	files=$(log_files)
+	[ -n "$files" ] || return 0
+	# shellcheck disable=SC2086 # one file name per line; splitting is intended
+	awk "$EVENTS_AWK" $files
+}
+
 # Text for security(1)'s interactive mode: quote and escape \ and ".
 sec_quote() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
 
@@ -620,6 +709,22 @@ cmd_status() {
 	connecting) return "$EX_CONNECTING" ;;
 	*) return "$EX_DOWN" ;;
 	esac
+}
+
+cmd_events() {
+	local count=${LINES:-30} out
+	resolve_profile
+	[ -n "$(log_files)" ] || die "no logs for $PROFILE yet (they are created on connect)"
+	out=$(log_events | tail -n "$count")
+	if [ -z "$out" ]; then
+		say "no events yet"
+		return 0
+	fi
+	if [ -t 1 ]; then
+		printf '%s\n' "$out" | awk -F'\t' '{ printf "%-19s  %-11s  %s\n", $1, $2, $3 }'
+	else
+		printf '%s\n' "$out"
+	fi
 }
 
 cmd_log() {
@@ -1147,7 +1252,7 @@ main() {
 		return "$EX_USAGE"
 	fi
 	case $POS0 in
-	connect | disconnect | status | log | monitor | setup | profile | creds | autostart) ;;
+	connect | disconnect | status | events | log | monitor | setup | profile | creds | autostart) ;;
 	*) usage_error "unknown command: $POS0" ;;
 	esac
 	if [ "$HELP" = 1 ]; then
@@ -1159,6 +1264,7 @@ main() {
 	connect) check_npos 1 && check_opts t ;;
 	disconnect | status) check_npos 1 && check_opts ;;
 	log) check_npos 1 && check_opts f n ;;
+	events) check_npos 1 && check_opts n ;;
 	monitor) check_npos 1 && check_opts i n ;;
 	setup) check_npos 2 && check_opts t ;;
 	profile)
