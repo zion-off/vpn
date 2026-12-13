@@ -11,7 +11,7 @@ readonly VERSION=0.1.0
 readonly PROG=vpn
 
 # Exit statuses. Documented under EXIT STATUS in vpn(1).
-readonly EX_ERR=1 EX_USAGE=2 EX_DOWN=3 EX_CONNECTING=4 EX_NOPERM=77
+readonly EX_ERR=1 EX_USAGE=2 EX_DOWN=3 EX_CONNECTING=4 EX_UNHEALTHY=5 EX_NOPERM=77
 
 # Under sudo, keep using the invoking user's profiles, not root's.
 USER_HOME=
@@ -107,6 +107,7 @@ Commands:
   disconnect          disconnect
   status              show the connection state and whether traffic flows
   events              list restarts and reconnects, with the reason
+  doctor              check the connection and say what is wrong
   log                 print the OpenVPN log
   monitor             live graph of download and upload speed, with stall alerts
   setup [file]        guided first-time setup: profile, login, autostart
@@ -169,7 +170,7 @@ it last came back up after a restart ('last up'), how often openvpn restarted
 in the last hour and why ('restarts'), and whether the other end of the tunnel
 answers a ping ('tunnel'). 'connected' only means that openvpn finished its
 handshake; a 'tunnel' line saying there is no reply means that traffic is not
-getting through.
+getting through. Use 'vpn doctor' to find out why.
 EOF
 }
 
@@ -189,6 +190,33 @@ stopped.
 
 Options:
   -n, --lines count  show only the last count events (default 30)
+EOF
+}
+
+help_doctor() {
+	cat <<EOF
+Usage: vpn doctor [-n seconds]
+
+Check a connected tunnel for a while and say what is wrong. It pings your
+router, the internet (1.1.1.1, outside the tunnel) and the far end of the
+tunnel at the same time, counts the bytes openvpn receives from the server,
+and looks at the restart history. From that it tells apart:
+
+  - a local network problem (router or internet dropping packets),
+  - a stalled tunnel (the internet works but nothing comes back through the
+    tunnel, which is what a server that drops your session looks like),
+  - a healthy tunnel.
+
+Exits 0 if the tunnel looks healthy, 5 if a problem was found, 3 if not
+connected.
+
+Options:
+  -n, --lines seconds  how long to watch (default: the server's keepalive
+                       interval plus 8, at least 12; 3 to 120)
+
+Environment:
+  VPN_PROBE_HOST       ping this address instead of the tunnel gateway
+  VPN_DOCTOR_INTERNET  ping this address instead of 1.1.1.1
 EOF
 }
 
@@ -562,6 +590,14 @@ probe_host() {
 		END { printf "%d %d %s\n", s, r, (avg == "" ? "-" : avg) }'
 }
 
+# The interface and gateway the Mac uses to reach an address: "interface gateway".
+route_via() {
+	route -n get "$1" 2>/dev/null | awk '
+		$1 == "interface:" { i = $2 }
+		$1 == "gateway:" { g = $2 }
+		END { if (i != "") print i, g }'
+}
+
 # openvpn counts every byte it reads from the server in its status file, so
 # this number stops growing when the server goes quiet. Prints it, or fails
 # if there is no recent status file (connection started by an older vpn).
@@ -802,7 +838,7 @@ cmd_status() {
 				elif [ "${recv:-0}" -gt 0 ]; then
 					printf 'tunnel:    degraded; %s replied only %s/%s\n' "$gw" "$recv" "$sent"
 				else
-					printf 'tunnel:    no reply from %s; the tunnel is stalled, or the gateway ignores ping\n' "$gw"
+					printf 'tunnel:    no reply from %s; the tunnel is stalled, or the gateway ignores ping (run: vpn doctor)\n' "$gw"
 				fi
 			fi
 		fi
@@ -828,6 +864,171 @@ cmd_events() {
 	else
 		printf '%s\n' "$out"
 	fi
+}
+
+cmd_doctor() {
+	local secs=${LINES:-} state iface addr server shost gw ping_s net_host tmp
+	local srv_if='' srv_gw='' net_if='' lb0='' lb1='' delta=0 have_bytes=0
+	local ls lr la ns nr na ts tr ta ll nl tl n lt ld net_bad=0 problem=0 verdict='' hint=''
+	local i plb last_grow=0 quiet=0 judged=0 recv=unknown
+	resolve_profile
+	state=$(conn_state)
+	case $state in
+	connecting)
+		say "$PROFILE is still connecting; try again in a moment"
+		return "$EX_CONNECTING"
+		;;
+	disconnected)
+		say "not connected to $PROFILE"
+		return "$EX_DOWN"
+		;;
+	esac
+	ping_s=$(log_timer ping)
+	: "${ping_s:=10}"
+	if [ -z "$secs" ]; then
+		secs=$((ping_s + 8))
+		[ "$secs" -ge 12 ] || secs=12
+		[ "$secs" -le 120 ] || secs=120
+	else
+		{ [ "$secs" -ge 3 ] && [ "$secs" -le 120 ]; } || usage_error "doctor: the time to watch must be 3 to 120 seconds"
+	fi
+
+	iface=$(log_interface)
+	addr=$(iface_address "$iface")
+	server=$(log_server)
+	shost=${server%:*}
+	gw=$(tunnel_gateway)
+	net_host=${VPN_DOCTOR_INTERNET:-1.1.1.1}
+	# Your own network is judged on the route openvpn uses to reach the server,
+	# so this works with full tunnels as well as split ones.
+	if [ -n "$shost" ]; then
+		read -r srv_if srv_gw <<<"$(route_via "$shost")"
+		[ "$srv_if" != "$iface" ] || srv_if='' srv_gw=''
+	fi
+	read -r net_if _ <<<"$(route_via "$net_host")"
+	[ "$net_if" != "$iface" ] || net_host=''
+
+	tmp=$(mktemp -d "${TMPDIR:-/tmp}/vpn.doctor.XXXXXX") || die "cannot create a temporary directory"
+	# shellcheck disable=SC2064 # expand $tmp now
+	trap "kill \$(jobs -p) 2>/dev/null; rm -rf '$tmp'" EXIT
+	trap 'exit 130' INT TERM
+
+	lb0=$(link_read_bytes) || lb0=''
+	[ -z "$srv_gw" ] || probe_host "$srv_gw" "$secs" 1 1000 >"$tmp/local" &
+	[ -z "$net_host" ] || probe_host "$net_host" "$secs" 1 1000 >"$tmp/net" &
+	[ -z "$gw" ] || probe_host "$gw" "$secs" 1 1000 >"$tmp/tunnel" &
+	say "watching $PROFILE for ${secs}s..."
+	# Watch the byte counter openvpn keeps for what it reads from the server. The
+	# server sends a keepalive every ping_s seconds, and openvpn rewrites the
+	# counter file every two seconds, so a healthy link grows at least every
+	# ping_s + 3 seconds or so. Waiting for ping_s + 4 is therefore safe.
+	if [ -n "$lb0" ]; then
+		have_bytes=1 plb=$lb0 i=0
+		while [ $i -lt "$secs" ]; do
+			sleep 1
+			i=$((i + 1))
+			if lb1=$(link_read_bytes) && [ "$lb1" != "$plb" ]; then
+				plb=$lb1 last_grow=$i
+			fi
+		done
+		lb1=$plb delta=$((plb - lb0))
+		quiet=$((secs - last_grow))
+		[ "$secs" -lt $((ping_s + 4)) ] || judged=1
+		if [ "$judged" = 1 ] && [ "$quiet" -ge $((ping_s + 4)) ]; then
+			recv=silent
+		elif [ "$delta" -gt 0 ]; then
+			recv=alive
+		fi
+	fi
+	wait
+
+	loss() { # sent received -> percent lost
+		if [ "${1:-0}" -gt 0 ]; then echo $((($1 - $2) * 100 / $1)); else echo 0; fi
+	}
+	ll=-1 nl=-1 tl=-1
+	if [ -s "$tmp/local" ]; then read -r ls lr la <"$tmp/local" && ll=$(loss "$ls" "$lr"); fi
+	if [ -s "$tmp/net" ]; then read -r ns nr na <"$tmp/net" && nl=$(loss "$ns" "$nr"); fi
+	if [ -s "$tmp/tunnel" ]; then read -r ts tr ta <"$tmp/tunnel" && tl=$(loss "$ts" "$tr"); fi
+	IFS=$'\t' read -r n lt ld <<<"$(restart_summary "$(hours_ago 1)")"
+
+	# Judge.
+	[ "$ll" -lt 20 ] && [ "$nl" -lt 20 ] || net_bad=1
+	if [ "${n:-0}" -ge 2 ]; then
+		hint="There were $n restarts in the last hour (see: vpn events)."
+	fi
+	if [ $net_bad = 1 ]; then
+		problem=1
+		verdict="Your own network is dropping packets (see above), so the tunnel cannot be judged. Fix that first: move closer to the router, try another network, or restart the router."
+	elif [ "$tl" -ge 0 ] && [ "$tr" -eq 0 ]; then
+		case $recv in
+		alive)
+			verdict="$gw does not answer ping, but openvpn is receiving data from the server, so the tunnel looks alive. Some gateways ignore ping; set VPN_PROBE_HOST to an address behind the VPN that does answer."
+			;;
+		silent)
+			problem=1
+			verdict="STALLED: your own network is fine, but nothing comes back through the tunnel, and the server has sent nothing for the last ${quiet}s."
+			;;
+		*)
+			problem=1
+			verdict="Nothing comes back from $gw. Either the tunnel is stalled, or this gateway ignores ping (set VPN_PROBE_HOST to an address behind the VPN that answers). Reconnect with this version of vpn for a definite answer."
+			;;
+		esac
+	elif [ "$tl" -ge 20 ]; then
+		problem=1
+		verdict="The tunnel lost $tl% of its packets while your own network was clean: it stalls on and off."
+	elif [ "$tl" -ge 0 ]; then
+		verdict="The tunnel looks healthy."
+	else
+		case $recv in
+		alive) verdict="No gateway address is known to ping, but openvpn is receiving data from the server, so the tunnel looks alive." ;;
+		silent)
+			problem=1
+			verdict="The server has sent nothing for the last ${quiet}s, so the tunnel looks stalled."
+			;;
+		*) verdict="Cannot judge: there is no gateway address to ping (set VPN_PROBE_HOST) and no usable byte counters (reconnect with this version of vpn to get them)." ;;
+		esac
+	fi
+	if [ $problem = 1 ] && [ $net_bad = 0 ]; then
+		if [ "${n:-0}" -ge 2 ]; then
+			hint="$hint Your own network is clean, so the problem is on the server side or beyond your router. Ask whoever runs the VPN server to check its log for your connection."
+		else
+			hint="If it keeps happening, see the restart history with: vpn events"
+		fi
+	fi
+
+	if [ "$QUIET" != 1 ]; then
+		printf '%s on %s%s, server %s\n\n' "$PROFILE" "$iface" "${addr:+ ($addr)}" "$server"
+		report_row() { printf '  %-15s %-20s %-13s %s\n' "$1" "$2" "$3" "$4"; }
+		report_line() { # label target sent received avg lossvalue
+			if [ "$6" -lt 0 ]; then
+				report_row "$1" "$2" "not checked" ""
+			else
+				report_row "$1" "$2" "$(($3 - $4))/$3 lost" "$([ "$5" = - ] || echo "$5 ms")"
+			fi
+		}
+		report_line "your network" "${srv_gw:--} (${srv_if:--})" "${ls:-0}" "${lr:-0}" "${la:--}" "$ll"
+		report_line "internet" "${net_host:-through tunnel}" "${ns:-0}" "${nr:-0}" "${na:--}" "$nl"
+		report_line "tunnel" "${gw:-unknown}" "${ts:-0}" "${tr:-0}" "${ta:--}" "$tl"
+		if [ $have_bytes = 1 ]; then
+			if [ "$recv" = silent ]; then
+				report_row "from server" "" "NOTHING" "no data for the last ${quiet}s ($delta bytes in ${secs}s)"
+			elif [ "$delta" -gt 0 ]; then
+				report_row "from server" "" "$delta bytes" "in ${secs}s, last data ${quiet}s ago"
+			else
+				report_row "from server" "" "0 bytes" "in ${secs}s (window too short to call it silent)"
+			fi
+		else
+			report_row "from server" "" "unknown" "(no byte counters; reconnect to get them)"
+		fi
+		if [ "${n:-0}" -gt 0 ]; then
+			report_row "restarts" "" "$n in 1 hour" "last at ${lt#* }: $ld"
+		else
+			report_row "restarts" "" "none in 1 hour" ""
+		fi
+		printf '\n%s\n' "$verdict"
+		[ -z "$hint" ] || printf '%s\n' "$hint" | fold -s -w 78
+	fi
+	[ $problem = 0 ] || return "$EX_UNHEALTHY"
 }
 
 cmd_log() {
@@ -1404,7 +1605,7 @@ main() {
 		return "$EX_USAGE"
 	fi
 	case $POS0 in
-	connect | disconnect | status | events | log | monitor | setup | profile | creds | autostart) ;;
+	connect | disconnect | status | events | doctor | log | monitor | setup | profile | creds | autostart) ;;
 	*) usage_error "unknown command: $POS0" ;;
 	esac
 	if [ "$HELP" = 1 ]; then
@@ -1416,7 +1617,7 @@ main() {
 	connect) check_npos 1 && check_opts t ;;
 	disconnect | status) check_npos 1 && check_opts ;;
 	log) check_npos 1 && check_opts f n ;;
-	events) check_npos 1 && check_opts n ;;
+	events | doctor) check_npos 1 && check_opts n ;;
 	monitor) check_npos 1 && check_opts i n ;;
 	setup) check_npos 2 && check_opts t ;;
 	profile)
