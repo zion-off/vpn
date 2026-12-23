@@ -1,0 +1,3 @@
+#!/bin/bash
+# Demo stand-in for route(8): everything outside the tunnel goes via en0.
+printf '   route to: %s\ndestination: %s\n    gateway: 192.168.1.1\n  interface: en0\n' "${3:-?}" "${3:-?}"

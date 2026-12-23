@@ -1,0 +1,5 @@
+#!/bin/bash
+# Demo stand-in for netstat(1): byte counters written by traffic.awk.
+read -r rx tx <"$DEMO_ROOT/counters" || exit 1
+echo "Name  Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll"
+echo "utun4 1500  <Link#18>                      $((rx / 900)) 0 $rx $((tx / 700)) 0 $tx 0"

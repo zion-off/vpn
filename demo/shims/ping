@@ -1,0 +1,27 @@
+#!/bin/bash
+# Demo stand-in for ping(8): pretends the hosts of the simulated VPN answer.
+c=1 i=1 host=
+while [ $# -gt 0 ]; do
+	case $1 in
+	-c) c=$2; shift 2 ;;
+	-i) i=$2; shift 2 ;;
+	-W) shift 2 ;;
+	-q) shift ;;
+	*) host=$1; shift ;;
+	esac
+done
+sleep "$(awk -v c="$c" -v i="$i" 'BEGIN { print (c - 1) * i }')"
+case $host in
+10.8.0.1) base=23 ;;
+192.168.1.1) base=3 ;;
+1.1.1.1) base=12 ;;
+*) base=20 ;;
+esac
+recv=$c
+if [ "$host" = 10.8.0.1 ] && [ -e "$VPN_STATE_DIR/.stall" ]; then recv=0; fi
+echo "--- $host ping statistics ---"
+echo "$c packets transmitted, $recv packets received, $(((c - recv) * 100 / c)).0% packet loss"
+if [ "$recv" -gt 0 ]; then
+	awk -v b="$base" -v s="$RANDOM" 'BEGIN { srand(s); a = b + rand() * 4 - 2
+		printf "round-trip min/avg/max/stddev = %.3f/%.3f/%.3f/%.3f ms\n", a - 1.5, a, a + 3, 1.1 }'
+fi

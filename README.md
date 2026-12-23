@@ -4,6 +4,8 @@ Connect to an OpenVPN server from the macOS command line instead of the
 OpenVPN Connect GUI. Give it your `.ovpn` file once; your VPN password is kept
 in the System keychain.
 
+![vpn status, events, monitor and doctor catching a stalled tunnel](demo/vpn.gif)
+
 ## Install
 
 ```sh

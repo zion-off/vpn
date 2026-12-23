@@ -1,0 +1,4 @@
+#!/bin/bash
+# Demo stand-in for ifconfig(8): the simulated tunnel interface.
+[ "${1:-}" = utun4 ] || exit 1
+printf 'utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n\tinet 10.8.0.6 --> 10.8.0.6 netmask 0xffffff00\n'
